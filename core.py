@@ -99,13 +99,19 @@ def cosine_distance(sliceA, sliceB, sliceA_name, sliceB_name,
     s_B = B_X + 0.01
 
     fileName = f"{filePath}/cosine_dist_gene_expr_{sliceA_name}_{sliceB_name}.npy"
+    expected_shape = (sliceA.shape[0], sliceB.shape[0])
 
     if os.path.exists(fileName) and not overwrite:
         print("Loading cached cosine distance matrix")
-        mat = np.load(fileName)
-        if use_gpu and isinstance(nx, ot.backend.TorchBackend):
-            return torch.from_numpy(mat).cuda()
-        return mat
+        try:
+            mat = np.load(fileName)
+            if mat.shape == expected_shape:
+                if use_gpu and isinstance(nx, ot.backend.TorchBackend):
+                    return torch.from_numpy(mat).cuda()
+                return mat
+            print(f"Cached cosine matrix shape {mat.shape} != {expected_shape}; recomputing.")
+        except Exception as e:
+            print(f"Failed to load cached cosine matrix ({e}); recomputing.")
 
     print("Computing cosine distance matrix")
     if isinstance(s_A, torch.Tensor) and isinstance(s_B, torch.Tensor):
@@ -204,6 +210,14 @@ def _preprocess(
     logFile.write(f"n_A={sliceA.shape[0]}  n_B={sliceB.shape[0]}\n")
     logFile.write(f"shared_genes={len(shared_genes)}  shared_ct={len(shared_ct)}\n\n")
 
+    # Robust cache keys: avoid collisions when names are omitted.
+    genes_sig = f"g{len(shared_genes)}"
+    ct_sig    = f"ct{len(shared_ct)}"
+    sliceA_tag = str(sliceA_name) if sliceA_name is not None else (
+        f"A_n{sliceA.shape[0]}_{genes_sig}_{ct_sig}")
+    sliceB_tag = str(sliceB_name) if sliceB_name is not None else (
+        f"B_n{sliceB.shape[0]}_{genes_sig}_{ct_sig}")
+
     # ── Spatial distance matrices ──────────────────────────────────────────────
     coordsA = nx.from_numpy(sliceA.obsm['spatial'].copy())
     coordsB = nx.from_numpy(sliceB.obsm['spatial'].copy())
@@ -236,7 +250,7 @@ def _preprocess(
 
     # ── Gene-expression cost ───────────────────────────────────────────────────
     cosine_dist_gene_expr = cosine_distance(
-        sliceA, sliceB, sliceA_name, sliceB_name, filePath,
+        sliceA, sliceB, sliceA_tag, sliceB_tag, filePath,
         use_rep=use_rep, use_gpu=use_gpu, nx=nx, overwrite=overwrite)
 
     # ── Cell-type mismatch penalty ─────────────────────────────────────────────
@@ -254,12 +268,23 @@ def _preprocess(
     logFile.write(f"M_celltype shape={M_celltype.shape}  beta={beta}\n")
 
     # ── Neighbourhood distributions ────────────────────────────────────────────
-    nd_cache_A = f"{filePath}/nd_{sliceA_name}.npy"
-    nd_cache_B = f"{filePath}/nd_{sliceB_name}.npy"
+    nd_cache_A = f"{filePath}/nd_{sliceA_tag}.npy"
+    nd_cache_B = f"{filePath}/nd_{sliceB_tag}.npy"
+    expected_nd_A = (sliceA.shape[0], len(shared_ct))
+    expected_nd_B = (sliceB.shape[0], len(shared_ct))
 
     if os.path.exists(nd_cache_A) and not overwrite:
         print("Loading cached neighbourhood distribution A")
-        nd_A = np.load(nd_cache_A)
+        try:
+            nd_A = np.load(nd_cache_A)
+            if nd_A.shape != expected_nd_A:
+                print(f"Cached nd_A shape {nd_A.shape} != {expected_nd_A}; recomputing.")
+                nd_A = neighborhood_distribution(sliceA, radius=radius)
+                np.save(nd_cache_A, nd_A)
+        except Exception as e:
+            print(f"Failed to load cached nd_A ({e}); recomputing.")
+            nd_A = neighborhood_distribution(sliceA, radius=radius)
+            np.save(nd_cache_A, nd_A)
     else:
         print("Computing neighbourhood distribution A")
         nd_A = neighborhood_distribution(sliceA, radius=radius)
@@ -267,7 +292,16 @@ def _preprocess(
 
     if os.path.exists(nd_cache_B) and not overwrite:
         print("Loading cached neighbourhood distribution B")
-        nd_B = np.load(nd_cache_B)
+        try:
+            nd_B = np.load(nd_cache_B)
+            if nd_B.shape != expected_nd_B:
+                print(f"Cached nd_B shape {nd_B.shape} != {expected_nd_B}; recomputing.")
+                nd_B = neighborhood_distribution(sliceB, radius=radius)
+                np.save(nd_cache_B, nd_B)
+        except Exception as e:
+            print(f"Failed to load cached nd_B ({e}); recomputing.")
+            nd_B = neighborhood_distribution(sliceB, radius=radius)
+            np.save(nd_cache_B, nd_B)
     else:
         print("Computing neighbourhood distribution B")
         nd_B = neighborhood_distribution(sliceB, radius=radius)
@@ -284,13 +318,31 @@ def _preprocess(
 
     # ── Neighbourhood dissimilarity M2 ────────────────────────────────────────
     if neighborhood_dissimilarity == 'jsd':
-        jsd_cache = f"{filePath}/jsd_{sliceA_name}_{sliceB_name}.npy"
+        jsd_cache = f"{filePath}/jsd_{sliceA_tag}_{sliceB_tag}.npy"
+        expected_jsd_shape = (sliceA.shape[0], sliceB.shape[0])
         if os.path.exists(jsd_cache) and not overwrite:
             print("Loading cached JSD matrix")
-            js_dist = np.load(jsd_cache)
-            M2 = (torch.from_numpy(js_dist).cuda()
-                  if use_gpu and isinstance(nx, ot.backend.TorchBackend)
-                  else nx.from_numpy(js_dist))
+            try:
+                js_dist = np.load(jsd_cache)
+                if js_dist.shape != expected_jsd_shape:
+                    print(f"Cached JSD shape {js_dist.shape} != {expected_jsd_shape}; recomputing.")
+                    js_dist = jensenshannon_divergence_backend(nd_A, nd_B)
+                    if isinstance(js_dist, torch.Tensor):
+                        np.save(jsd_cache, js_dist.cpu().numpy())
+                    else:
+                        np.save(jsd_cache, js_dist)
+                M2 = (torch.from_numpy(js_dist).cuda()
+                      if use_gpu and isinstance(nx, ot.backend.TorchBackend)
+                      else nx.from_numpy(js_dist))
+            except Exception as e:
+                print(f"Failed to load cached JSD matrix ({e}); recomputing.")
+                js_dist = jensenshannon_divergence_backend(nd_A, nd_B)
+                if isinstance(js_dist, torch.Tensor):
+                    np.save(jsd_cache, js_dist.cpu().numpy())
+                    M2 = js_dist
+                else:
+                    np.save(jsd_cache, js_dist)
+                    M2 = nx.from_numpy(js_dist)
         else:
             print("Computing JSD matrix")
             js_dist = jensenshannon_divergence_backend(nd_A, nd_B)

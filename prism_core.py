@@ -292,6 +292,30 @@ def prism_align(
     G_init_ = _to_np(p['G_init_t']) if p['G_init_t'] is not None else None
     n_A, n_B = sliceA.shape[0], sliceB.shape[0]
 
+    expected_shape = (n_A, n_B)
+    if M2.shape != expected_shape:
+        _log(f"M2 shape mismatch {M2.shape} != {expected_shape}; recomputing from neighbourhood distributions.")
+        nd_A = neighborhood_distribution(sliceA, radius=radius) + 0.01
+        nd_B = neighborhood_distribution(sliceB, radius=radius) + 0.01
+
+        if neighborhood_dissimilarity == 'jsd':
+            M2 = _to_np(jensenshannon_divergence_backend(nd_A, nd_B))
+        elif neighborhood_dissimilarity == 'cosine':
+            num = nd_A @ nd_B.T
+            den = np.linalg.norm(nd_A, axis=1)[:, None] * np.linalg.norm(nd_B, axis=1)[None, :]
+            M2  = 1.0 - num / (den + 1e-12)
+        elif neighborhood_dissimilarity == 'msd':
+            M2 = pairwise_msd(nd_A, nd_B)
+        else:
+            raise ValueError(
+                f"neighborhood_dissimilarity must be 'jsd', 'cosine', or 'msd'. Got: {neighborhood_dissimilarity!r}")
+
+        M2 = np.asarray(M2, dtype=np.float64)
+        _log(f"Recomputed M2 shape: {M2.shape}")
+
+    if M2.shape != expected_shape:
+        raise ValueError(f"M2 has invalid shape {M2.shape}; expected {expected_shape}.")
+
     # ── Step 2: Optional temporal correction of gene-expression cost ────────
     if correct_temporal:
         print("[PRISM] Computing temporally-corrected gene expression cost…")
